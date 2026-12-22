@@ -12,6 +12,7 @@ BINARY_PATH="/usr/bin/${SERVICE_NAME}"
 REPO_URL="https://github.com/galpt/cake-stats"
 RAW_URL="https://raw.githubusercontent.com/galpt/cake-stats/main"
 SCRIPT_DIR=$(dirname "$0")
+LAST_GO_VERSION="v1.0.31"
 DEFAULT_PORT="11112"
 DEFAULT_INTERVAL="1s"
 
@@ -85,59 +86,14 @@ check_deps() {
 
 # ---- Architecture detection -----------------------------------------------
 
-# Prints "le" on a little-endian MIPS system, and nothing on a big-endian one.
-# The output completes the name of a release asset, e.g., linux-mipsle. It
-# cannot be derived from "uname -m", which prints "mips" for both.
-detect_mips_endianness() {
-    # DISTRIB_ARCH starts with mipsel or mips64el on a little-endian system.
-    if [ -f /etc/openwrt_release ]; then
-        local dist_arch
-        dist_arch=$(grep '^DISTRIB_ARCH=' /etc/openwrt_release 2>/dev/null | head -1 | cut -d"'" -f2)
-        case "$dist_arch" in
-            mipsel*|mips64el*) echo "le"; return ;;
-            mips*) return ;;
-        esac
-    fi
-
-    # Some MIPS kernels report the byte order.
-    if [ -r /proc/cpuinfo ]; then
-        local order
-        order=$(grep -i 'byte order' /proc/cpuinfo 2>/dev/null | head -1 | tr '[:upper:]' '[:lower:]')
-        case "$order" in
-            *little*) echo "le"; return ;;
-            *big*)    return ;;
-        esac
-    fi
-
-    # The header of any native binary states the byte order.
-    if command -v readelf >/dev/null 2>&1 && [ -r /bin/sh ]; then
-        if readelf -h /bin/sh 2>/dev/null | grep -qi 'little endian'; then
-            echo "le"; return
-        elif readelf -h /bin/sh 2>/dev/null | grep -qi 'big endian'; then
-            return
-        fi
-    fi
-}
-
+# Bober compiles only for 64-bit x86 and ARM. The last release written in Go
+# supports the other architectures.
 detect_arch() {
-    local arch suffix
-    arch=$(uname -m)
-    case "$arch" in
-        x86_64)           echo "linux-amd64" ;;
-        aarch64|arm64)    echo "linux-arm64" ;;
-        armv7l)           echo "linux-armv7" ;;
-        armv6l)           echo "linux-armv6" ;;
-        i386|i686)        echo "linux-386" ;;
-        mips)
-            suffix=$(detect_mips_endianness)
-            echo "linux-mips${suffix}" ;;
-        mipsel|mipsle)    echo "linux-mipsle" ;;
-        mips64)
-            suffix=$(detect_mips_endianness)
-            echo "linux-mips64${suffix}" ;;
-        mips64el|mips64le) echo "linux-mips64le" ;;
+    case "$(uname -m)" in
+        x86_64)        echo "linux-amd64" ;;
+        aarch64|arm64) echo "linux-arm64" ;;
         *)
-            die "Unsupported architecture: $arch"
+            die "Unsupported architecture: $(uname -m). Version ${LAST_GO_VERSION} may support it: ${REPO_URL}/releases/tag/${LAST_GO_VERSION}"
             ;;
     esac
 }
@@ -174,8 +130,9 @@ install_file() {
 }
 
 install_binary() {
-    local name
-    name="${SERVICE_NAME}-$(detect_arch)"
+    local arch name
+    arch=$(detect_arch) || exit 1
+    name="${SERVICE_NAME}-${arch}"
     log_info "Downloading ${name}..."
     fetch "${REPO_URL}/releases/latest/download/${name}.tar.gz" "${TMP_DIR}/archive.tar.gz"
     tar -xzf "${TMP_DIR}/archive.tar.gz" -C "$TMP_DIR" || die "The archive could not be extracted."
