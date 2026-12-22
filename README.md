@@ -38,6 +38,7 @@
 
 ## Requirements
 
+- A 64-bit x86 or ARM processor (`x86_64` or `aarch64`)
 - Linux with the `sch_cake` module, which is packaged as `kmod-sched-cake` on OpenWrt
 - The `tc` utility from iproute2
 - A web browser released in 2023 or later
@@ -137,16 +138,18 @@ The `id` of an instance is the name of its interface. If CAKE is attached to a c
 
 ## Design
 
-The program consists of small packages that depend on each other through interfaces:
+The program is written in [Bober](https://bober-lang.dev), and consists of small modules in `src`:
 
-- `pkg/collector` – runs `tc`;
-- `pkg/parser` – converts the output to data;
-- `pkg/link` – asks the kernel which interfaces carry redirected ingress traffic;
-- `pkg/history` – derives rates and keeps the samples;
-- `pkg/monitor` – polls the collector and publishes the results;
-- `pkg/server` – answers HTTP requests and streams events;
-- `pkg/web` – builds the page;
-- `pkg/types` and `pkg/units` – define the data and convert quantities.
+- `main` – connects the other modules;
+- `options` – reads the command line;
+- `tc` – runs `tc`;
+- `parser`, `header` and `body` – convert the output to data;
+- `link` – asks the kernel which interfaces carry redirected ingress traffic;
+- `history` – derives rates and keeps the samples;
+- `monitor` – polls `tc` and publishes the results;
+- `server`, `hub` and `json` – answer HTTP requests and stream events;
+- `web` – builds the page from the files in `web/assets`;
+- `types` and `units` – define the data and convert quantities.
 
 ### Interface names
 
@@ -162,34 +165,29 @@ CAKE can only shape the traffic that leaves an interface. Incoming traffic is us
 
 ## Development
 
-Go 1.26 or later is required to build the program, and Node.js to test the scripts of the web interface.
+[Bober](https://bober-lang.dev) is required to build the program, and Node.js to test the scripts of the web interface.
 
 ```sh
-go build ./cmd/cake-stats
-go vet ./...
-go test ./...
-node --test pkg/web/tests/*.test.js
+bober build -release -o cake-stats src/main.bob
+bober check src
+bober test src
+node --test web/tests/*.test.js
 ```
 
-A binary for a router can be built on any computer:
+A binary for an ARM router can be built on any computer:
 
 ```sh
-CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -ldflags "-s -w" ./cmd/cake-stats
+bober build -release -target arm64-linux -o cake-stats src/main.bob
 ```
 
-The file `pkg/types/types_easyjson.go` is generated. It has to be updated after a change to `pkg/types/types.go`:
+The option `-baseline` supports x86 processors from before 2009. The version that the program prints is the content of `src/version.txt`, which the release workflow sets.
 
-```sh
-go install github.com/mailru/easyjson/easyjson@latest
-go generate ./...
-```
-
-The program uses [Fiber](https://gofiber.io/) as its HTTP framework, [zerolog](https://github.com/rs/zerolog) for logging, and [easyjson](https://github.com/mailru/easyjson) for JSON. The web interface includes [uPlot](https://github.com/leeoniya/uPlot) and the [JetBrains Mono](https://www.jetbrains.com/lp/mono/) font, whose licenses are in `pkg/web/assets/vendor`. Contributions should not add further dependencies without need.
+Apart from the standard library of Bober, the program has no dependencies. The web interface includes [uPlot](https://github.com/leeoniya/uPlot) and the [JetBrains Mono](https://www.jetbrains.com/lp/mono/) font, whose licenses are in `web/assets/vendor`. Contributions should not add further dependencies without need.
 
 ## Limitations
 
 - There is no authentication or encryption. The port should be reachable only from a trusted network, or through a reverse proxy that provides both.
-- Statistics are available only on Linux. The binaries for Windows and FreeBSD start, but cannot collect any data.
+- Bober compiles only for 64-bit x86 and ARM, so there are no binaries for MIPS, 32-bit ARM or 32-bit x86. [Version 1.0.31](https://github.com/galpt/cake-stats/releases/tag/v1.0.31), written in Go, supports these.
 - The history is kept in memory, and is lost when the program stops.
 
 ## See also
