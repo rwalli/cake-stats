@@ -1,0 +1,60 @@
+import { Store } from "./history"
+import { Monitor } from "./monitor"
+import { CakeStats, StatsResponse } from "./types"
+import { indexOf } from "std/algo"
+import { Writer } from "std/io"
+import { Json, Logger } from "std/log"
+import { millisecond, second, sleep } from "std/time"
+
+class Recorder {
+	published: StatsResponse[] = []
+
+	publish(message: StatsResponse) { this.published.push(message) }
+}
+
+class Lines implements Writer {
+	lines: string[] = []
+
+	write(s: string) throws IoError { this.lines.push(s) }
+}
+
+test "a failure keeps the last result and is logged once" {
+	const missing = new IoError("NotFound", "run", "tc")
+	const results: (CakeStats[] | IoError)[] = [[{ ...new CakeStats(), id: "eth0" }], missing, missing, []]
+	const out = new Recorder()
+	const log = new Lines()
+	let calls = 0
+	const m = new Monitor(() => {
+		const r = results[calls]
+		calls++
+		if (r instanceof IoError) {
+			throw r
+		}
+		return r
+	}, out, new Store(5), second, new Logger(new Json(log)))
+	for (const _ of results) {
+		m.poll()
+	}
+	assert out.published.map(p => p.error) == ["", `${missing}`, `${missing}`, ""]
+	assert out.published.map(p => p.interfaces.length) == [1, 1, 1, 0]
+	assert out.published.every(p => p.updatedAt != 0.0)
+	assert m.latest.intervalMs == 1000 && m.latest.historyCapacity == 5
+	assert log.lines.length == 2 && indexOf(log.lines[0], "NotFound") >= 0 && indexOf(log.lines[1], "recovered") >= 0
+}
+
+test "a slow poll delays the next one, but causes no burst" {
+	const out = new Recorder()
+	let calls = 0
+	const m = new Monitor(() => {
+		calls++
+		if (calls == 1) {
+			sleep(35 * millisecond)
+		}
+		return []
+	}, out, new Store(5), 10 * millisecond, new Logger(new Json(new Lines())))
+	const job = async m.run()
+	sleep(34 * millisecond)
+	assert out.published.length == 0
+	sleep(22 * millisecond) // Polls end at 35, 35, 45 and 55 ms.
+	assert out.published.length == 4
+}

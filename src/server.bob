@@ -1,0 +1,70 @@
+//! Provides the web interface and the HTTP API.
+
+import { Hub } from "./hub"
+import { encode } from "./json"
+import { History, StatsResponse } from "./types"
+import { Page } from "./web"
+import { EncodeError, quoted } from "std/encoding/json"
+import { Body, Request, Response, Status } from "std/http"
+import { Router } from "std/http/router"
+
+/// The data of the API.
+export interface Data {
+	latest: StatsResponse
+
+	history(): History
+}
+
+/// The routes of the program, which stream the events of hub.
+export function router(data: Data, hub: Hub, page: Page): Router {
+	const r = new Router()
+	r.use((req, next) => {
+		const res = next(req)
+		res.headers.set("server", "cake-stats")
+		return res
+	})
+	r.get("/", (req, params) => servePage(req, page))
+	r.get("/api/stats", (req, params) => json(() => encode(data.latest)))
+	r.get("/api/history", (req, params) => json(() => encodeHistory(data.history())))
+	r.get("/events", (req, params) => serveEvents(hub))
+	return r
+}
+
+function servePage(req: Request, page: Page): Response {
+	const fresh = req.headers.get("if-none-match") == page.etag
+	const res = if (fresh) new Response(Status.NotModified) else new Response(Status.OK, page.html)
+	res.headers.set("cache-control", "no-cache")
+	res.headers.set("etag", page.etag)
+	if (!fresh) {
+		res.headers.set("content-type", "text/html; charset=utf-8")
+		res.headers.set("content-security-policy", page.policy)
+		res.headers.set("x-content-type-options", "nosniff")
+	}
+	return res
+}
+
+function json(body: () => string throws EncodeError): Response {
+	try {
+		const res = new Response(Status.OK, body())
+		res.headers.set("cache-control", "no-store")
+		res.headers.set("content-type", "application/json; charset=utf-8")
+		return res
+	} catch (e: EncodeError) {
+		return new Response(Status.InternalServerError)
+	}
+}
+
+/// An object with the ID of each instance as a key.
+function encodeHistory(history: History): string throws EncodeError {
+	return `{${history.map(entry => `${quoted(entry[0])}:${encode(entry[1])}`).join(",")}}`
+}
+
+function serveEvents(hub: Hub): Response {
+	const events = hub.subscribe()
+	const res = new Response(Status.OK)
+	res.body = new Body(events, null, () => hub.unsubscribe(events))
+	res.headers.set("content-type", "text/event-stream")
+	res.headers.set("cache-control", "no-cache")
+	res.headers.set("x-accel-buffering", "no") // Tells nginx not to delay events.
+	return res
+}

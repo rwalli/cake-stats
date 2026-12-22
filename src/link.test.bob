@@ -1,0 +1,43 @@
+import { KernelClassifier, Kinds, infoKind, loadKinds } from "./link"
+import { HashMap } from "std/collections/hashmap"
+
+function kinds(...entries: [string, string][]): Kinds {
+	const out = new HashMap[string, string]()
+	for (const [name, kind] of entries) {
+		out.set(name, kind)
+	}
+	return out
+}
+
+/// A netlink attribute with its padding.
+function attr(kind: u8, value: string): string {
+	let s = String.fromBytes([(4 + value.length) as u8, 0, kind, 0]) + value
+	while (s.length % 4 != 0) {
+		s += "\0"
+	}
+	return s
+}
+
+test "the kind decides, not the name" {
+	const c = new KernelClassifier(() => kinds(["wan-down", "ifb"], ["ifbridge", "bridge"], ["eth0", ""]))
+	assert c.isIfb("wan-down") && !c.isIfb("ifbridge") && !c.isIfb("eth0")
+	assert c.isIfb("ifb-gone") && !c.isIfb("gone") // Not listed: decided by name.
+}
+
+test "the name decides when the kernel cannot be asked" {
+	const c = new KernelClassifier(() => {
+		throw new IoError("PermissionDenied", "socket", "netlink")
+	})
+	assert c.isIfb("ifb4pppoe-wan") && !c.isIfb("pppoe-wan")
+}
+
+test "the kernel lists the loopback interface" {
+	assert loadKinds().get("lo") == ""
+}
+
+test "the kind is found among nested attributes" {
+	assert infoKind(attr(4, "x") + attr(1, "ifb\0")) == "ifb"
+	for (const malformed of ["", "\x01", "\0\0\0\0", "\xff\xff\x01\0", attr(4, "x")]) {
+		assert infoKind(malformed) == ""
+	}
+}

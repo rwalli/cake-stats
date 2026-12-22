@@ -1,0 +1,114 @@
+//! The data that cake-stats collects and serves.
+
+import { Name } from "std/encoding/json"
+
+/// The statistics of one CAKE tin.
+export class CakeTier {
+	name = ""
+	thresh = ""
+	target = ""
+	interval = ""
+	pkDelay: string @Name["pk_delay"] = ""
+	avDelay: string @Name["av_delay"] = ""
+	spDelay: string @Name["sp_delay"] = ""
+	backlog = ""
+	pkts: u64 = 0
+	bytes: u64 = 0
+	wayInds: u64 @Name["way_inds"] = 0
+	wayMiss: u64 @Name["way_miss"] = 0
+	wayCols: u64 @Name["way_cols"] = 0
+	drops: u64 = 0
+	marks: u64 = 0
+	ackDrop: u64 @Name["ack_drop"] = 0
+	spFlows: u64 @Name["sp_flows"] = 0
+	bkFlows: u64 @Name["bk_flows"] = 0
+	unFlows: u64 @Name["un_flows"] = 0
+	maxLen: u64 @Name["max_len"] = 0
+	quantum: u64 = 0
+}
+
+/// The configuration and statistics of one CAKE instance.
+export class CakeStats {
+	/// Identifies the instance across polls. It is the interface name for a root qdisc. For a child qdisc the class ID
+	/// of its parent follows, after a space, as several instances can share one interface.
+	id = ""
+	device: string @Name["interface"] = ""
+	handle = ""
+	/// The class ID of the parent, such as "1:10", or empty for a root qdisc.
+	parent = ""
+	direction = ""
+	bandwidth = ""
+	diffservMode: string @Name["diffserv_mode"] = ""
+	rtt = ""
+	overhead = ""
+	dualMode: string @Name["dual_mode"] = ""
+	fwmarkMask: string @Name["fwmark_mask"] = ""
+	natEnabled: bool @Name["nat_enabled"] = false
+	/// The framing compensation: "atm", "ptm" or "noatm".
+	atmMode: string @Name["atm_mode"] = ""
+	/// The minimum packet unit, or empty if none is configured.
+	mpu = ""
+	washEnabled: bool @Name["wash_enabled"] = false
+	memLimit: string @Name["memlimit"] = ""
+	rawHeader: string @Name["raw_header"] = ""
+
+	sentBytes: u64 @Name["sent_bytes"] = 0
+	sentPkts: u64 @Name["sent_pkts"] = 0
+	dropped: u64 = 0
+	overlimits: u64 = 0
+	requeues: u64 = 0
+
+	backlogBytes: string @Name["backlog_bytes"] = ""
+	backlogPkts: u64 @Name["backlog_pkts"] = 0
+
+	memoryUsed: string @Name["memory_used"] = ""
+	memoryTotal: string @Name["memory_total"] = ""
+	capacityEstimate: string @Name["capacity_estimate"] = ""
+
+	minNetSize: string @Name["min_net_size"] = ""
+	maxNetSize: string @Name["max_net_size"] = ""
+	minAdjSize: string @Name["min_adj_size"] = ""
+	maxAdjSize: string @Name["max_adj_size"] = ""
+	avgHdrOffset: string @Name["avg_hdr_offset"] = ""
+
+	tiers: CakeTier[] = []
+	/// When the instance was read, in RFC 3339 format.
+	updatedAt: string @Name["updated_at"] = ""
+
+	// The fields below are computed by history.Store. The rates are zero on the first poll, as there is no earlier
+	// sample to compare with.
+	txBytesPerS: f64 @Name["tx_bytes_per_s"] = 0.0
+	dropsPerS: f64 @Name["drops_per_s"] = 0.0
+	maxAvDelayMs: f64 @Name["max_av_delay_ms"] = 0.0
+	maxPkDelayMs: f64 @Name["max_pk_delay_ms"] = 0.0
+}
+
+/// One point of the history of a CAKE instance.
+export class HistorySample {
+	/// Unix time in seconds, with millisecond precision.
+	t = 0.0
+	/// Throughput in bytes per second.
+	tx = 0.0
+	/// Highest average delay of any tin, in milliseconds.
+	av = 0.0
+	/// Highest peak delay of any tin, in milliseconds.
+	pk = 0.0
+	/// Dropped packets per second.
+	dr = 0.0
+}
+
+/// The message sent to clients on every poll.
+export class StatsResponse {
+	interfaces: CakeStats[] = []
+	/// The Unix time of the last successful poll, in the form used by HistorySample; zero if no poll has succeeded.
+	updatedAt: f64 @Name["updated_at"] = 0.0
+	/// The time between polls, in milliseconds.
+	intervalMs: i64 @Name["interval_ms"] = 0
+	/// The number of samples kept per instance.
+	historyCapacity: i32 @Name["history_capacity"] = 0
+	/// Why the latest poll failed; empty if it succeeded.
+	error = ""
+}
+
+/// The ID of each CAKE instance, in order, with its samples, oldest first.
+export type History = [string, HistorySample[]][]

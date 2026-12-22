@@ -1,0 +1,22 @@
+//! JSON for browsers.
+
+import * as json from "std/encoding/json"
+import { codePoint, utf8 } from "std/string"
+
+/// The JSON of v in valid UTF-8, with U+FFFD in place of each invalid byte. The kernel allows any bytes in the name of an
+/// interface, but a browser ends an event stream that it cannot decode.
+export function encode[T](v: T): string throws json.EncodeError { return valid(json.encode(v)) }
+
+function valid(s: string): string {
+	if (s.every(c => c < 0x80)) {
+		return s
+	}
+	let out = ""
+	let i = 0
+	while (i < s.length) {
+		const [cp, end] = codePoint(s, i)
+		out += utf8(cp)
+		i = end
+	}
+	return out
+}

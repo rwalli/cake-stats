@@ -1,0 +1,113 @@
+//! Serves a web page with live statistics of CAKE.
+
+import { Store } from "./history"
+import { Hub } from "./hub"
+import { Classifier, KernelClassifier } from "./link"
+import { Monitor } from "./monitor"
+import { OptionError, Options, parseOptions, usage } from "./options"
+import { parse } from "./parser"
+import { router } from "./server"
+import { Source, Tc } from "./tc"
+import { CakeStats } from "./types"
+import versionFile from "./version.txt" @Embed
+import { Page } from "./web"
+import { CryptoError } from "std/crypto/error"
+import { Server } from "std/http"
+import { stderr } from "std/io"
+import { Json, Logger } from "std/log"
+import { dial } from "std/net"
+import { args, signals } from "std/process"
+import { trim } from "std/string"
+import { formatDuration, local, now, rfc3339, second, sleep } from "std/time"
+import { ParseError } from "std/types"
+
+/// How long a slow device may take to run tc, even if the interval is shorter.
+const minTimeout = 5 * second
+
+const shutdownTimeout = 3 * second
+
+function main(): u8 {
+	const version = trim(versionFile)
+	let options = new Options()
+	try {
+		options = parseOptions(args())
+		if (options.help) {
+			complain(usage)
+			return 0
+		}
+		if (options.version) {
+			print(`cake-stats ${version}`)
+			return 0
+		}
+		options.validate()
+	} catch (e: OptionError) {
+		complain(`${e}\n${usage}`)
+		return 2
+	}
+	const log = new Logger(new Json()).with({ version: version })
+	try {
+		run(options, log)
+	} catch (e: IoError | ParseError | CryptoError) {
+		log.error("the server has failed", { error: `${e}` })
+		return 1
+	}
+	log.info("stopped")
+	return 0
+}
+
+function complain(text: string) {
+	try {
+		stderr.write(text)
+	} catch (e: IoError) {} // There is nowhere left to report it.
+}
+
+/// Serves until a signal asks to stop.
+function run(o: Options, log: Logger) throws IoError | ParseError | CryptoError {
+	const stop = signals("SIGINT", "SIGTERM")
+	const page = new Page()
+	const hub = new Hub()
+	const source = new Tc()
+	const links = new KernelClassifier()
+	const timeout = if (o.interval > minTimeout) o.interval else minTimeout
+	const monitor = new Monitor(() => collect(source, links, timeout), hub, new Store(o.history), o.interval, log)
+
+	const server = new Server()
+	server.addr = o.address()
+	refuseSharedPort(server.addr)
+	server.listen()
+	log.info("starting", { address: o.address(), interval: formatDuration(o.interval) })
+	const routes = router(monitor, hub, page)
+	const serving = async server.serve(req => routes.handle(req))
+	const polling = async monitor.run()
+	const ticking = async hub.run()
+
+	const [first] = await ...[serving, async awaitStop(() => stop.next())]
+	if (first == 1) {
+		hub.close()
+		server.close()
+		await ...[serving, async sleep(shutdownTimeout)]
+	}
+}
+
+function awaitStop(next: () => string | null) { next() }
+
+/// Reads the CAKE instances that exist now.
+function collect(source: Source, links: Classifier, timeout: i64): CakeStats[] throws IoError {
+	const stats = parse(source.read(timeout), links)
+	const time = rfc3339(now(), local())
+	for (const cs of stats) {
+		cs.updatedAt = time
+	}
+	return stats
+}
+
+/// Fails if a server already listens on address. Bober lets programs of one user share a port, so that a second instance
+/// would otherwise start and receive some of the requests of the first.
+function refuseSharedPort(address: string) throws IoError {
+	try {
+		dial(address, second).close()
+	} catch {
+		return
+	}
+	throw new IoError("AddrInUse", "listen", address)
+}

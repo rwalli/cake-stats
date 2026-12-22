@@ -1,0 +1,125 @@
+//! Distributes server-sent events.
+
+import { encode } from "./json"
+import { StatsResponse } from "./types"
+import { Signal } from "builtin/fiber"
+import { EncodeError } from "std/encoding/json"
+import { ReadCloser } from "std/io"
+import { second, sleep } from "std/time"
+
+/// How often a stream without events gets a comment. Writing something is the only way to notice that a client has gone.
+const keepAlive = 15 * second
+
+export class Hub {
+	private streams: EventStream[] = []
+	private last = ""
+	private closed = false
+
+	/// Sends a message to every stream. One that is too slow gets only the newest message.
+	publish(message: StatsResponse) {
+		if (this.closed) {
+			return
+		}
+		try {
+			this.last = `data: ${encode(message)}\n\n`
+		} catch (e: EncodeError) {
+			return // No rate or delay is infinite.
+		}
+		for (const s of this.streams) {
+			s.offer(this.last)
+		}
+	}
+
+	/// A stream of the last event, if any, and then every new one. It ends along with the hub.
+	subscribe(): EventStream {
+		const s = new EventStream(this)
+		if (this.closed) {
+			s.end()
+			return s
+		}
+		if (this.last != "") {
+			s.offer(this.last)
+		}
+		this.streams.push(s)
+		return s
+	}
+
+	unsubscribe(s: EventStream) {
+		const i = this.streams.indexOf(s)
+		if (i >= 0) {
+			this.streams.remove(i)
+		}
+	}
+
+	/// Ends every stream.
+	close() {
+		this.closed = true
+		for (const s of this.streams) {
+			s.end()
+		}
+		this.streams = []
+	}
+
+	/// Keeps idle streams alive until the hub is closed.
+	run() {
+		while (!this.closed) {
+			sleep(keepAlive)
+			for (const s of this.streams) {
+				s.tick()
+			}
+		}
+	}
+}
+
+/// The events of a hub as the body of a response.
+export class EventStream implements ReadCloser {
+	private hub: Hub
+	/// What is being sent. The comment makes the client see the headers at once.
+	private current = ": connected\n\n"
+	/// What to send next, or empty.
+	private next = ""
+	private idle = false
+	private ended = false
+	private change = new Signal()
+
+	constructor(hub: Hub) { this.hub = hub }
+
+	/// Sends event next, in place of one that is still waiting.
+	offer(event: string) {
+		this.next = event
+		this.idle = false
+		this.change.wake()
+	}
+
+	/// Sends a comment if there was no event since the last tick.
+	tick() {
+		if (this.idle && this.next == "") {
+			this.offer(": keep-alive\n\n")
+		}
+		this.idle = true
+	}
+
+	end() {
+		this.ended = true
+		this.change.wake()
+	}
+
+	read(n: i32): string | null throws IoError {
+		while (this.current == "") {
+			if (this.ended) {
+				return null
+			}
+			if (this.next == "") {
+				this.change.wait()
+			}
+			this.current = this.next
+			this.next = ""
+		}
+		const size = if (n < this.current.length) n else this.current.length
+		const piece = this.current.slice(0, size)
+		this.current = this.current.slice(size, this.current.length)
+		return piece
+	}
+
+	close() throws IoError { this.hub.unsubscribe(this) }
+}

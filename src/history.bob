@@ -1,0 +1,122 @@
+//! Derives rates from successive statistics and keeps the recent samples of every CAKE instance.
+
+import { CakeStats, History, HistorySample } from "./types"
+import * as units from "./units"
+import { sortBy } from "std/algo"
+import { HashMap } from "std/collections/hashmap"
+import { monotonic } from "std/time"
+
+/// The smallest number of samples that can form a line.
+export const minCapacity: i32 = 2
+
+/// The history of every CAKE instance.
+export class Store {
+	/// The number of samples kept per instance.
+	readonly capacity: i32
+	private tracks = new HashMap[string, Track]()
+
+	constructor(capacity: i32) { this.capacity = if (capacity < minCapacity) minCapacity else capacity }
+
+	/// Fills in the computed fields of stats, which were collected at now, and adds a sample to each instance. Instances
+	/// absent from stats are dropped. The rates depend on at, the same moment on a clock that is never set.
+	record(stats: CakeStats[], now: i64, at: i64 = monotonic()) {
+		const active = new HashMap[string, Track]()
+		for (const cs of stats) {
+			for (const t of cs.tiers) {
+				cs.maxAvDelayMs = larger(cs.maxAvDelayMs, units.milliseconds(t.avDelay))
+				cs.maxPkDelayMs = larger(cs.maxPkDelayMs, units.milliseconds(t.pkDelay))
+			}
+			const next = new Reading(cs, at)
+			const track = this.tracks.get(cs.id) ?? new Track(this.capacity)
+			const last = track.last
+			if (last != null && last.handle == next.handle) {
+				const elapsed = ((next.at - last.at) as f64) / 1000000000.0
+				if (elapsed > 0.0) {
+					cs.txBytesPerS = increase(last.bytes, next.bytes) / elapsed
+					cs.dropsPerS = increase(last.dropped, next.dropped) / elapsed
+				}
+				const sample = new HistorySample()
+				sample.t = unixSeconds(now)
+				sample.tx = cs.txBytesPerS
+				sample.av = cs.maxAvDelayMs
+				sample.pk = cs.maxPkDelayMs
+				sample.dr = cs.dropsPerS
+				track.samples.push(sample)
+			}
+			track.last = next
+			active.set(cs.id.copy(), track)
+		}
+		this.tracks = active
+	}
+
+	/// All samples, sorted by the ID of the instance.
+	snapshot(): History {
+		const out: History = []
+		for (const [id, track] of this.tracks) {
+			out.push([id, track.samples.ordered()])
+		}
+		sortBy(out, (a, b) => a[0] < b[0])
+		return out
+	}
+}
+
+/// Converts an instant in ns to the form used by HistorySample.
+export function unixSeconds(t: i64): f64 { return ((t / 1000000) as f64) / 1000.0 }
+
+/// The history of one instance.
+class Track {
+	last: Reading | null = null
+	samples: Ring
+
+	constructor(capacity: i32) { this.samples = new Ring(capacity) }
+}
+
+/// The counters of an instance at one moment. The handle tells apart a qdisc and its replacement, whose counters start
+/// from zero.
+class Reading {
+	at: i64
+	handle: string
+	bytes: u64
+	dropped: u64
+
+	constructor(cs: CakeStats, at: i64) {
+		this.at = at
+		this.handle = cs.handle.copy()
+		this.bytes = cs.sentBytes
+		this.dropped = cs.dropped
+		if (cs.sentBytes == 0) {
+			for (const t of cs.tiers) {
+				this.bytes += t.bytes
+			}
+		}
+	}
+}
+
+/// How much a counter grew; zero if it was reset.
+function increase(before: u64, after: u64): f64 { return if (after < before) 0.0 else (after - before) as f64 }
+
+function larger(a: f64, b: f64): f64 { return if (b > a) b else a }
+
+/// A circular buffer that overwrites its oldest sample when full.
+class Ring {
+	private capacity: i32
+	private samples: HistorySample[] = []
+	/// Where the oldest sample is once the buffer is full.
+	private next = 0
+
+	constructor(capacity: i32) { this.capacity = capacity }
+
+	push(s: HistorySample) {
+		if (this.samples.length < this.capacity) {
+			this.samples.push(s)
+			return
+		}
+		this.samples[this.next] = s
+		this.next = (this.next + 1) % this.capacity
+	}
+
+	/// The samples, oldest first.
+	ordered(): HistorySample[] {
+		return [...this.samples.slice(this.next, this.samples.length), ...this.samples.slice(0, this.next)]
+	}
+}

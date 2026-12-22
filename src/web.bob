@@ -1,0 +1,47 @@
+//! Builds the web interface. The style sheet, the scripts and the font are placed inside the page itself, so it needs no
+//! Internet access and works under any path of a reverse proxy.
+
+import index from "../web/assets/index.html" @Embed
+import app from "../web/assets/js/app.js" @Embed
+import card from "../web/assets/js/card.js" @Embed
+import chart from "../web/assets/js/chart.js" @Embed
+import dialog from "../web/assets/js/dialog.js" @Embed
+import dom from "../web/assets/js/dom.js" @Embed
+import format from "../web/assets/js/format.js" @Embed
+import samples from "../web/assets/js/samples.js" @Embed
+import sparkline from "../web/assets/js/sparkline.js" @Embed
+import stream from "../web/assets/js/stream.js" @Embed
+import table from "../web/assets/js/table.js" @Embed
+import style from "../web/assets/style.css" @Embed
+import font from "../web/assets/vendor/JetBrainsMono.woff2" @Embed
+import plot from "../web/assets/vendor/uPlot.iife.min.js" @Embed
+import plotStyle from "../web/assets/vendor/uPlot.min.css" @Embed
+import { CryptoError } from "std/crypto/error"
+import { sha256 } from "std/crypto/hash"
+import * as base64 from "std/encoding/base64"
+import * as hex from "std/encoding/hex"
+import { replace } from "std/string"
+
+/// The scripts in order of dependency.
+const scripts = [plot, format, dom, samples, sparkline, table, card, chart, dialog, stream, app]
+
+/// The complete web interface.
+export class Page {
+	html: string
+	/// Identifies the content in the HTTP cache of a browser.
+	etag: string
+	/// A Content-Security-Policy that allows nothing but the parts of the page and requests to its own server.
+	policy: string
+
+	constructor() throws CryptoError {
+		const css = plotStyle + replace(style, "{{font}}", `data:font/woff2;base64,${base64.encode(font)}`)
+		const js = scripts.map(s => s + "\n").join("")
+		this.html = replace(replace(index, "{{style}}", css), "{{script}}", js)
+		this.etag = `"${hex.encode(sha256(this.html))}"`
+		this.policy = "default-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'self'; font-src data:; "
+			+ `img-src data:; style-src '${digest(css)}'; script-src '${digest(js)}'`
+	}
+}
+
+/// The source expression that allows one inline element.
+function digest(content: string): string throws CryptoError { return `sha256-${base64.encode(sha256(content))}` }

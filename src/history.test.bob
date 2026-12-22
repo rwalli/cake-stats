@@ -1,0 +1,87 @@
+import { Ring, Store, minCapacity } from "./history"
+import { CakeStats, CakeTier, HistorySample } from "./types"
+import { millisecond, second } from "std/time"
+
+const start: i64 = 1000 * second
+
+function instance(id: string, handle: string, sent: u64, dropped: u64 = 0): CakeStats {
+	return { ...new CakeStats(), id: id, handle: handle, sentBytes: sent, dropped: dropped }
+}
+
+/// Adds one instance to the store, and returns it with its computed fields.
+function record(s: Store, at: i64, cs: CakeStats): CakeStats {
+	s.record([cs], start + at, at)
+	return cs
+}
+
+test "rates and delays" {
+	const s = new Store(10)
+	const first = instance("eth0", "", 1000, 1)
+	first.tiers = [
+		{ ...new CakeTier(), avDelay: "2ms", pkDelay: "300us" },
+		{ ...new CakeTier(), avDelay: "100us", pkDelay: "1s" }
+	]
+	record(s, 0, first)
+	assert first.txBytesPerS == 0.0 && first.maxAvDelayMs == 2.0 && first.maxPkDelayMs == 1000.0
+	const next = record(s, 100 * millisecond, instance("eth0", "", 1500, 2))
+	assert next.txBytesPerS == 5000.0 && next.dropsPerS == 10.0
+	const [id, samples] = s.snapshot()[0]
+	assert id == "eth0" && samples.length == 1 && samples[0].t == 1000.1 && samples[0].tx == 5000.0
+}
+
+test "the tins give the rate where there is no total" {
+	const s = new Store(10)
+	const tins = (n: u64): CakeStats => {
+		const cs = instance("eth0", "", 0)
+		cs.tiers = [{ ...new CakeTier(), bytes: n }, { ...new CakeTier(), bytes: n }]
+		return cs
+	}
+	record(s, 0, tins(10))
+	assert record(s, second, tins(60)).txBytesPerS == 100.0
+}
+
+test "rates are zero after a reset" {
+	const s = new Store(10)
+	record(s, 0, instance("eth0", "1", 1000, 10))
+	const reset = record(s, second, instance("eth0", "1", 5))
+	assert reset.txBytesPerS == 0.0 && reset.dropsPerS == 0.0
+	assert record(s, 2 * second, instance("eth0", "2", 9000)).txBytesPerS == 0.0 // The qdisc was replaced.
+	assert record(s, 2 * second, instance("eth0", "2", 9999)).txBytesPerS == 0.0 // No time has passed.
+}
+
+test "instances on one interface are separate, and sorted" {
+	const s = new Store(10)
+	for (const i of 0 ... 1) {
+		s.record([instance("eth0 :2", "", (i * 700) as u64), instance("eth0 :1", "", (i * 100) as u64)], start,
+			i * second)
+	}
+	const [a, b] = s.snapshot()
+	assert a[0] == "eth0 :1" && a[1][0].tx == 100.0
+	assert b[0] == "eth0 :2" && b[1][0].tx == 700.0
+}
+
+test "an absent instance is dropped" {
+	const s = new Store(10)
+	record(s, 0, instance("eth0", "", 0))
+	record(s, second, instance("eth0", "", 0))
+	s.record([], start, 2 * second)
+	assert s.snapshot().length == 0
+}
+
+test "the ring keeps the newest samples in order" {
+	for (const count of [0, 1, 2, 3, 4, 7]) {
+		const r = new Ring(3)
+		for (const i of 0 ... count - 1) {
+			r.push({ ...new HistorySample(), t: i as f64 })
+		}
+		const kept = r.ordered().map(s => s.t as i32)
+		assert kept.length == (if (count < 3) count else 3)
+		for (const i of 0 ... kept.length - 1) {
+			assert kept[i] == count - kept.length + i
+		}
+	}
+}
+
+test "the capacity has a minimum" {
+	assert new Store(-1).capacity == minCapacity
+}

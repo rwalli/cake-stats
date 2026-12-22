@@ -1,0 +1,53 @@
+import { Tc, find } from "./tc"
+import { indexOf } from "std/algo"
+import { chmod, makeTempDir, writeFile } from "std/fs"
+import { second } from "std/time"
+
+/// The path of a new shell script.
+function script(text: string): string {
+	const path = `${makeTempDir()}/tc`
+	writeFile(path, `#!/bin/sh\n${text}\n`)
+	chmod(path, 0o755)
+	return path
+}
+
+/// The message of the error that running a script gives.
+function failure(text: string, timeout: i64): string {
+	try {
+		new Tc(script(text)).read(timeout)
+		return ""
+	} catch (e: IoError) {
+		return `${e}`
+	}
+}
+
+test "the arguments, the locale and the output are right" {
+	assert new Tc(script("echo \"$* $LC_ALL\"; echo ignored >&2")).read(10 * second) == "-s qdisc C\n"
+}
+
+test "output longer than the buffer of a pipe is complete" {
+	assert new Tc(script("head -c 300000 /dev/zero")).read(10 * second).length == 300000
+}
+
+test "standard error explains a failure" {
+	const message = failure("echo 'Cannot open netlink socket' >&2; exit 1", 10 * second)
+	assert indexOf(message, "exit status 1: Cannot open netlink socket") >= 0
+}
+
+test "a program that hangs is stopped" {
+	// The clock of a test stands still while a program runs, so only a timeout of zero can pass.
+	assert indexOf(failure("exec sleep 60", 0), "TimedOut") >= 0
+}
+
+test "a missing program" {
+	assert new Tc("/no/such/tc").read(second) throws new IoError("Other", "run",
+		"/no/such/tc -s qdisc: No such file or directory")
+}
+
+test "the search path comes before the fixed paths" {
+	const tool = script("")
+	const dir = tool.slice(0, tool.length - 3)
+	assert find("tc", `/none:${dir}`, ["/bin/sh"]) == tool
+	assert find("no-such-tool", "", ["/no/such/path", tool]) == tool
+	assert find("no-such-tool", "/none", []) == "no-such-tool"
+}

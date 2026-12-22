@@ -1,0 +1,127 @@
+//! The command-line options, in the form that Go programs use: one or two dashes, and the value after a space or "=".
+
+import { minCapacity } from "./history"
+import { indexOf, startsWith } from "std/algo"
+import { scanFloat } from "std/float"
+import { parseInt, stripPrefix } from "std/string"
+import { formatDuration, hour, microsecond, millisecond, minute, nanosecond, second } from "std/time"
+import { ParseError } from "std/types"
+
+const minInterval: i64 = 10 * millisecond
+
+export const usage = `Usage of cake-stats:
+  -host address
+    	address to listen on (default "0.0.0.0")
+  -port port
+    	TCP port to listen on (default 11112)
+  -interval time
+    	time between polls (default 100ms)
+  -history number
+    	number of samples to keep per CAKE instance (default 300)
+  -version
+    	print the version and exit
+`
+
+/// Explains to the user why the options cannot be used.
+export class OptionError {
+	message: string
+
+	constructor(message: string) { this.message = message }
+
+	toString(): string { return this.message }
+}
+
+export class Options {
+	host = "0.0.0.0"
+	port = 11112
+	interval: i64 = 100 * millisecond
+	history = 300
+	version = false
+	help = false
+
+	/// The address in the form that std/net takes.
+	address(): string {
+		return if (indexOf(this.host, ":") >= 0) `[${this.host}]:${this.port}` else `${this.host}:${this.port}`
+	}
+
+	validate() throws OptionError {
+		if (this.port < 1 || this.port > 65535) {
+			throw new OptionError(`-port must be in the range 1–65535, not ${this.port}`)
+		}
+		if (this.interval < minInterval) {
+			throw new OptionError(`-interval must be at least ${formatDuration(minInterval)}, not ${formatDuration(this.interval)}`)
+		}
+		if (this.history < minCapacity) {
+			throw new OptionError(`-history must be at least ${minCapacity}, not ${this.history}`)
+		}
+	}
+}
+
+/// Reads the arguments after the name of the program.
+export function parseOptions(args: string[]): Options throws OptionError {
+	const o = new Options()
+	let i = 0
+	while (i < args.length) {
+		const arg = args[i]
+		i++
+		const option = stripPrefix(arg, "--") ?? stripPrefix(arg, "-")
+		if (option == null || option == "") {
+			throw new OptionError(`unexpected argument: "${arg}"`)
+		}
+		const equals = indexOf(option, "=")
+		const name = if (equals < 0) option else option.slice(0, equals)
+		if (["h", "help", "version"].includes(name) && equals < 0) {
+			o.version = o.version || name == "version"
+			o.help = o.help || name != "version"
+			continue
+		}
+		if (!["host", "port", "interval", "history"].includes(name)) {
+			throw new OptionError(`unknown option: ${arg}`)
+		}
+		if (equals < 0 && i == args.length) {
+			throw new OptionError(`option needs a value: ${arg}`)
+		}
+		const value = if (equals < 0) args[i] else option.slice(equals + 1, option.length)
+		if (equals < 0) {
+			i++
+		}
+		try {
+			switch (name) {
+				case "host": o.host = value
+				case "port": o.port = parseInt(value)
+				case "interval": o.interval = parseDuration(value)
+				default: o.history = parseInt(value)
+			}
+		} catch (e: ParseError) {
+			throw new OptionError(`invalid value "${value}" for option -${name}`)
+		}
+	}
+	return o
+}
+
+// Units that start with another unit of the table come first.
+const durationUnits: [string, i64][] = [
+	["ns", nanosecond],
+	["us", microsecond],
+	["µs", microsecond],
+	["ms", millisecond],
+	["s", second],
+	["m", minute],
+	["h", hour]
+]
+
+/// Parses a duration such as "500ms", "1.5s" or "1m30s".
+function parseDuration(s: string): i64 throws ParseError {
+	let total = 0.0
+	let at = 0
+	while (at < s.length || at == 0) {
+		const [n, end] = scanFloat(s, at)
+		const unit = durationUnits.find(u => startsWith(s.slice(end, s.length), u[0]))
+		if (unit == null) {
+			throw new ParseError("syntax", end)
+		}
+		total += n * (unit[1] as f64)
+		at = end + unit[0].length
+	}
+	return total as i64
+}

@@ -1,0 +1,52 @@
+//! Converts the quantities printed by tc into numbers.
+
+import { parseFloat } from "std/float"
+import { parseInt, stripSuffix } from "std/string"
+import { ParseError } from "std/types"
+
+/// A unit suffix with its factor.
+type Scale = [string, f64]
+
+// Suffixes that end in another suffix of the same table come first.
+const sizeScales: Scale[] = [["Gb", 1073741824.0], ["Mb", 1048576.0], ["Kb", 1024.0], ["b", 1.0]]
+const delayScales: Scale[] = [["us", 0.001], ["ms", 1.0], ["s", 1000.0]]
+
+/// Parses a counter such as "42" or "42p"; 0 for any other input.
+export function count(s: string): u64 {
+	try {
+		return parseInt[u64](stripSuffix(s, "p") ?? s)
+	} catch (e: ParseError) {
+		return 0
+	}
+}
+
+/// Parses a size such as "238656b" or "32Mb", in which the prefixes are powers of 1024; 0 for any other input.
+export function bytes(s: string): u64 { return convert(s, sizeScales) as u64 }
+
+/// The inverse of bytes. It uses the largest unit that divides n exactly, so no precision is lost.
+export function formatBytes(n: u64): string {
+	for (const [suffix, factor] of sizeScales) {
+		const unit = factor as u64
+		if (n >= unit && n % unit == 0) {
+			return `${n / unit}${suffix}`
+		}
+	}
+	return "0b"
+}
+
+/// Parses a delay such as "545us", "5.81ms" or "2s"; 0 for any other input.
+export function milliseconds(s: string): f64 { return convert(s, delayScales) }
+
+function convert(s: string, scales: Scale[]): f64 {
+	for (const [suffix, factor] of scales) {
+		const number = stripSuffix(s, suffix)
+		if (number == null) { continue }
+		try {
+			const v = parseFloat(number)
+			return if (v >= 0.0 && v * factor < 9223372036854775808.0) v * factor else 0.0
+		} catch (e: ParseError) {
+			return 0.0
+		}
+	}
+	return 0.0
+}

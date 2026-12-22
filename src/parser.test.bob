@@ -1,0 +1,278 @@
+import { NameClassifier } from "./link"
+import * as parser from "./parser"
+import besteffort from "./testdata/besteffort.txt" @Embed
+import multi from "./testdata/cake_mq.txt" @Embed
+import multiIfb from "./testdata/cake_mq_ifb.txt" @Embed
+import multiIngress from "./testdata/cake_mq_ingress.txt" @Embed
+import many from "./testdata/many_qdiscs.txt" @Embed
+import standalone from "./testdata/standalone.txt" @Embed
+import { CakeStats, CakeTier } from "./types"
+import { HashMap } from "std/collections/hashmap"
+import { formatInt, replace, split } from "std/string"
+
+function parse(output: string): CakeStats[] { return parser.parse(output, new NameClassifier()) }
+
+function parseOne(output: string): CakeStats {
+	const stats = parse(output)
+	assert stats.length == 1
+	return stats[0]
+}
+
+/// A block for one qdisc with the given first line.
+function withHeader(line: string): string {
+	return line
+		+ ` 
+ Sent 100000 bytes 300 pkt (dropped 4, overlimits 5 requeues 6) 
+ backlog 150b 12p requeues 6
+ memory used: 50000b of 32Mb
+ capacity estimate: 100Mbit
+ min/max network layer size:           28 /    1500
+ min/max overhead-adjusted size:       66 /    1538
+ average network hdr offset:           14
+
+                  Tin 0
+  thresh        100Mbit
+  pk_delay       3.26ms
+  backlog            7b
+  pkts              300
+  drops               4
+
+`
+}
+
+// Issue 2: two network cards with 16 queues each made tc print more than 32 qdiscs.
+test "many qdiscs" {
+	const stats = parse(many)
+	assert stats.map(s => s.device) == ["pppoe-wan", "ifb4pppoe-wan"]
+	assert stats.map(s => s.direction) == ["egress", "ingress"]
+	assert stats.map(s => s.tiers.length) == [1, 1]
+}
+
+test "no limits" {
+	const interfaces: i32 = 100
+	const queues: i32 = 300
+	let s = ""
+	for (const i of 0 ... interfaces - 1) {
+		s += withHeader(`qdisc cake 80${formatInt(i, 16)}: dev veth${i} root refcnt 2 bandwidth 1Gbit`)
+	}
+	s += "qdisc cake_mq 1: dev eth0 root \n"
+	for (const i of 1 ... queues) {
+		s += withHeader(`qdisc cake 0: dev eth0 parent 1:${formatInt(i, 16)} bandwidth 1Gbit`)
+	}
+	const stats = parse(s)
+	assert stats.length == interfaces + 1
+	assert stats[interfaces].sentPkts == 90000 && stats[interfaces].tiers[0].pkts == 90000
+}
+
+// The names are ones that the kernel accepts. See dev_valid_name in net/core/dev.c.
+test "interface names" {
+	const cases: [string, string][] = ["eth0", "pppoe-wan", "eth1.100", "br-lan", "wl0-ap0", "@wan", "wan+lan", "x",
+		"fifteen-bytes-x", "parent", "root", "dev", "ingress", "cake", "cake_mq", "qdisc", "bandwidth", "Sent", "nat",
+		"0", "__proto__", "constructor", "toString", "<b>", "&amp;", "\"wan\"", "'wan'", "a\\b", "%s", "$(id)", "`id`",
+		"réseau", "网络", "сеть", "🚀", "...", "-", "#", "?a=b",
+		"\\xff"].map((n: string): [string, string] => [n, n])
+	cases.append([
+		["\xff", "\\xff"],
+		["\xfe", "\\xfe"],
+		["a\x01b", "a\\x01b"],
+		["wan\u{200b}", "wan\\u200b"],
+		["wan\u{2003}x", "wan\\u2003x"],
+		["wan\u{85}x", "wan\\u0085x"]
+	])
+	const seen = new HashMap[string, string]()
+	for (const [device, name] of cases) {
+		for (const place of ["root", "parent 1:10", "parent :a"]) {
+			const line = `qdisc cake 8011: dev ${device} ${place} refcnt 2 bandwidth 100Mbit besteffort nonat nowash`
+			const cs = parseOne(withHeader(line))
+			assert cs.device == name && cs.direction == "egress" && cs.bandwidth == "100Mbit"
+			assert !cs.natEnabled && cs.sentPkts == 300
+			assert !seen.has(cs.id)
+			seen.set(cs.id, line)
+		}
+	}
+}
+
+test "several instances on one interface" {
+	const stats = parse("qdisc mq 0: dev eth0 root \n"
+		+ withHeader("qdisc cake 8001: dev eth0 parent :1 bandwidth 1Gbit")
+		+ withHeader("qdisc cake 8002: dev eth0 parent :2 bandwidth 1Gbit"))
+	assert stats.map(s => s.id) == ["eth0 :1", "eth0 :2"] && stats[1].parent == ":2"
+}
+
+test "header and counters" {
+	const [egress, ingress] = parse(standalone)
+	assert egress.device == "eth1" && egress.id == "eth1" && egress.handle == "800d" && egress.direction == "egress"
+	assert egress.bandwidth == "50Mbit" && egress.diffservMode == "diffserv4" && egress.dualMode == "dual-srchost"
+	assert egress.rtt == "100ms" && egress.atmMode == "atm" && egress.overhead == "48" && egress.memLimit == "32Mb"
+	assert egress.natEnabled && !egress.washEnabled
+	assert egress.sentBytes == 453393887 && egress.sentPkts == 1599017 && egress.dropped == 2515
+	assert egress.overlimits == 2072988 && egress.requeues == 0 && egress.backlogBytes == "0b"
+	assert egress.memoryUsed == "238656b" && egress.memoryTotal == "32Mb" && egress.capacityEstimate == "50Mbit"
+	assert egress.minNetSize == "28" && egress.maxNetSize == "1500"
+	assert egress.minAdjSize == "106" && egress.maxAdjSize == "1749" && egress.avgHdrOffset == "14"
+	assert ingress.device == "ifb4eth1" && ingress.direction == "ingress" && ingress.tiers[2].avDelay == "1.49ms"
+}
+
+test "each row of the table ends up in its own field" {
+	const names = "thresh target interval pk_delay av_delay sp_delay backlog pkts bytes way_inds way_miss way_cols drops "
+		+ "marks ack_drop sp_flows bk_flows un_flows max_len quantum"
+	let output = "qdisc cake 1: dev eth0 root \n\n   Tin 0 Tin 1\n"
+	let i = 1
+	for (const name of split(names, " ")) {
+		output += `  ${name} ${i} ${i + 100}\n`
+		i++
+	}
+	assert parseOne(output).tiers[1] == {
+		...new CakeTier(),
+		name: "Tin 1",
+		thresh: "101",
+		target: "102",
+		interval: "103",
+		pkDelay: "104",
+		avDelay: "105",
+		spDelay: "106",
+		backlog: "107",
+		pkts: 108,
+		bytes: 109,
+		wayInds: 110,
+		wayMiss: 111,
+		wayCols: 112,
+		drops: 113,
+		marks: 114,
+		ackDrop: 115,
+		spFlows: 116,
+		bkFlows: 117,
+		unFlows: 118,
+		maxLen: 119,
+		quantum: 120
+	}
+}
+
+test "names of tins" {
+	const cases: [string, string[]][] = [
+		["Tin 0", ["Tin 0"]],
+		["Tin 0  Tin 1  Tin 2", ["Tin 0", "Tin 1", "Tin 2"]],
+		["Bulk Best Effort Voice", ["Bulk", "Best Effort", "Voice"]],
+		["Bulk Best Effort Video Voice", ["Bulk", "Best Effort", "Video", "Voice"]],
+		["Alpha", ["Alpha", ""]]
+	]
+	for (const [heading, want] of cases) {
+		const row = want.map(_ => " 1Mbit").join("")
+		assert parseOne(`qdisc cake 1: dev eth0 root\n\n  ${heading}\n  thresh${row}\n`).tiers.map(t => t.name) == want
+	}
+}
+
+function options(text: string): CakeStats { return parseOne(`qdisc cake 1: dev eth0 root refcnt 2 ${text}\n`) }
+
+test "options" {
+	for (const mode of ["diffserv3", "diffserv4", "diffserv8", "besteffort", "precedence"]) {
+		assert options(mode).diffservMode == mode
+	}
+	for (const mode of ["flowblind", "srchost", "dsthost", "hosts", "flows", "dual-srchost", "dual-dsthost",
+		"triple-isolate"]) {
+		assert options(mode).dualMode == mode
+	}
+	for (const mode of ["atm", "ptm", "noatm"]) {
+		assert options(mode).atmMode == mode
+	}
+	assert options("raw").atmMode == "noatm"
+	assert options("mpu 84").mpu == "84" && options("fwmark 0xff").fwmarkMask == "0xff"
+	assert options("overhead -8").overhead == "-8"
+	assert options("nat").natEnabled && !options("nonat").natEnabled
+	assert options("wash").washEnabled && !options("nowash").washEnabled
+	assert options("ingress").direction == "ingress"
+	assert options("bandwidth 1Mbit autorate-ingress").bandwidth == "autorate-ingress"
+	assert options("bandwidth unlimited").bandwidth == "unlimited"
+	assert options("new-option 5 rtt 1ms").rtt == "1ms" && options("rtt").rtt == ""
+}
+
+test "variants of the body" {
+	const cs = parseOne("qdisc cake 1: dev eth0 root \n Sent 100 bytes 3 pkt (dropped 0, overlimits 0 requeues 0) \n"
+		+ " Sent software 40 bytes 1 pkt\n Sent hardware 60 bytes 2 pkt\n rate 8bit 1pps backlog 1Kb 2p requeues 0\n"
+		+ " memory used: 0b of 4Mb\n capacity estimate: 0bit\n min/max network layer size:        65535 /       0\n"
+		+ " active queues:                         1\n")
+	assert cs.sentBytes == 100 && cs.backlogBytes == "1Kb" && cs.backlogPkts == 2
+	assert cs.capacityEstimate == "" && cs.minNetSize == "" && cs.maxNetSize == ""
+	const other = parseOne(withHeader("qdisc cake 1: dev eth0 root"))
+	assert other.backlogBytes == "150b" && other.backlogPkts == 12 && other.tiers[0].backlog == "7b"
+}
+
+test "multi-queue" {
+	const cs = parseOne(multi)
+	assert cs.device == "eth0" && cs.id == "eth0" && cs.handle == "1" && cs.parent == "" && cs.direction == "egress"
+	assert cs.bandwidth == "100Mbit" && cs.sentBytes == 450000000 && cs.sentPkts == 1600000 && cs.dropped == 250
+	assert cs.overlimits == 2200000 && cs.requeues == 5 && cs.backlogBytes == "0b"
+	assert cs.memoryUsed == "220000b" && cs.memoryTotal == "64Mb" && cs.capacityEstimate == "100Mbit"
+	assert cs.tiers.length == 4 && cs.tiers[3].pkDelay == "700us"
+	const t = cs.tiers[1]
+	assert t.name == "Best Effort" && t.thresh == "100Mbit" && t.quantum == 1514 && t.pkts == 1594000
+	assert t.bytes == 452000000 && t.drops == 250 && t.wayInds == 25000 && t.wayMiss == 18000 && t.maxLen == 24000
+	assert t.pkDelay == "600us" && t.avDelay == "50us" && t.spDelay == "5us"
+}
+
+test "direction of a multi-queue" {
+	assert parseOne(multiIngress).direction == "ingress"
+	const cs = parseOne(multiIfb)
+	assert cs.direction == "ingress" && cs.sentBytes == 2556898768 && cs.tiers[2].pkDelay == "234us"
+	assert cs.capacityEstimate == ""
+}
+
+// The kernel gives a cake_mq set as the default qdisc the handle zero, which tc omits from the parent of a queue.
+test "multi-queue with a handle of zero" {
+	const cs = parseOne("qdisc cake_mq 0: dev eth0 root \n"
+		+ withHeader("qdisc cake 0: dev eth0 parent :2 bandwidth unlimited")
+		+ withHeader("qdisc cake 0: dev eth0 parent :1 bandwidth unlimited"))
+	assert cs.sentPkts == 600 && cs.id == "eth0"
+}
+
+test "a queue without traffic does not affect the packet sizes" {
+	const busy = withHeader("qdisc cake 0: dev eth0 parent 1:2")
+	const idle = replace(busy, "28 /    1500", "65535 /       0")
+	for (const queues of [idle + busy, busy + idle]) {
+		const cs = parseOne("qdisc cake_mq 1: dev eth0 root \n" + queues)
+		assert cs.minNetSize == "28" && cs.maxNetSize == "1500"
+	}
+}
+
+test "multi-queues on two interfaces" {
+	const stats = parse("qdisc cake_mq 1: dev a root \nqdisc cake_mq 1: dev b root \n"
+		+ withHeader("qdisc cake 0: dev a parent 1:1") + withHeader("qdisc cake 0: dev b parent 1:1")
+		+ withHeader("qdisc cake 0: dev b parent 1:2"))
+	assert stats.map(s => s.sentPkts) == [300, 600]
+}
+
+test "no instances" {
+	for (const output of ["", "\n\n", "qdisc", "qdisc ", "qdisc cake", "qdisc cake 1:", "qdisc cake 1: dev",
+		"Sent 1 bytes",
+		"qdisc noqueue 0: dev cake root refcnt 2 \n Sent 0 bytes 0 pkt (dropped 0, overlimits 0 requeues 0) \n",
+		"qdisc fq_codel 0: dev eth0 parent :1 limit 10240p\n"]) {
+		assert parse(output).length == 0
+	}
+}
+
+// A trap cannot be caught, so no output of tc may cause one.
+test "damaged output does not stop the program" {
+	let state: u32 = 1
+	const random = (n: i32): i32 => {
+		state = state * 1664525 + 1013904223
+		return ((state >> 8) % (n as u32)) as i32
+	}
+	for (const text of [standalone, besteffort, multi, multiIfb]) {
+		for (const _ of 1 ... 1500) {
+			const bytes = [...text]
+			for (const _ of 0 ... random(12)) {
+				const at = random(bytes.length)
+				switch (random(3)) {
+					case 0: bytes[at] = random(256) as u8
+					case 1: bytes[at] = " \n:/0"[random(5)]
+					default: for (const _ of 0 ... random(40)) {
+						bytes.remove(random(bytes.length))
+					}
+				}
+			}
+			for (const cs of parse(String.fromBytes(bytes))) {
+				assert cs.id != ""
+			}
+		}
+	}
+}

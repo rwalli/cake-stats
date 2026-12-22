@@ -1,0 +1,76 @@
+//! Polls CAKE at a fixed interval and publishes the results.
+
+import { Store, unixSeconds } from "./history"
+import { CakeStats, History, StatsResponse } from "./types"
+import { Logger } from "std/log"
+import { millisecond, monotonic, now, sleep } from "std/time"
+
+/// Returns the CAKE instances that exist now.
+export type Collect = () => CakeStats[] throws IoError
+
+/// Receives the result of every poll.
+export interface Publisher { publish(message: StatsResponse) }
+
+export class Monitor {
+	/// The result of the last poll. It is replaced, never changed.
+	latest = new StatsResponse()
+	private collect: Collect
+	private publisher: Publisher
+	private store: Store
+	private interval: i64
+	private log: Logger
+
+	/// Polls every interval ns, and keeps the samples in store.
+	constructor(collect: Collect, publisher: Publisher, store: Store, interval: i64, log: Logger) {
+		this.collect = collect
+		this.publisher = publisher
+		this.store = store
+		this.interval = interval
+		this.log = log
+		this.latest.intervalMs = interval / millisecond
+		this.latest.historyCapacity = store.capacity
+	}
+
+	/// The recent samples of every instance.
+	history(): History { return this.store.snapshot() }
+
+	/// Polls for ever. A poll that takes longer than the interval delays the next one, but causes no burst after it.
+	run(): never {
+		let next = monotonic()
+		while (true) {
+			this.poll()
+			const t = monotonic()
+			next = if (next + this.interval > t) next + this.interval else t
+			sleep(next - t)
+		}
+	}
+
+	poll() {
+		const next = { ...this.latest }
+		try {
+			const stats = this.collect()
+			const t = now()
+			this.store.record(stats, t)
+			next.interfaces = stats
+			next.updatedAt = unixSeconds(t)
+			next.error = ""
+		} catch (e: IoError) {
+			next.error = `${e}`
+		}
+		this.logChange(this.latest.error, next.error)
+		this.latest = next
+		this.publisher.publish(next)
+	}
+
+	/// Reports an error once, rather than on every poll.
+	private logChange(before: string, after: string) {
+		if (before == after) {
+			return
+		}
+		if (after == "") {
+			this.log.info("polling has recovered")
+		} else {
+			this.log.error("polling has failed", { error: after })
+		}
+	}
+}

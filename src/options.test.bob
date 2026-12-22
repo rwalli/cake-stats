@@ -1,0 +1,48 @@
+import { OptionError, parseOptions } from "./options"
+import { millisecond, minute, second } from "std/time"
+
+/// Whether the arguments are refused, while they are read or validated.
+function refused(...args: string[]): bool {
+	try {
+		parseOptions(args).validate()
+		return false
+	} catch (e: OptionError) {
+		return true
+	}
+}
+
+test "defaults" {
+	const o = parseOptions([])
+	o.validate()
+	assert o.address() == "0.0.0.0:11112" && o.interval == 100 * millisecond && o.history == 300
+}
+
+test "one or two dashes, and a space or an equals sign" {
+	const o = parseOptions(["-host", "::1", "--port=80", "-interval=1.5s", "--history", "5"])
+	o.validate()
+	assert o.address() == "[::1]:80" && o.interval == 1500 * millisecond && o.history == 5
+	assert parseOptions(["-version"]).version && parseOptions(["--help"]).help
+}
+
+test "durations" {
+	const cases: [string, i64][] = [
+		["500ms", 500 * millisecond],
+		["1m30s", 90 * second],
+		["2m", 2 * minute],
+		["0.5s", 500 * millisecond],
+		["20000us", 20 * millisecond]
+	]
+	for (const [text, want] of cases) {
+		assert parseOptions(["-interval", text]).interval == want
+	}
+	for (const text of ["", "5", "s", "1x", "1s2", "-1s", "0s", "1 s"]) {
+		assert refused("-interval", text)
+	}
+}
+
+test "values out of range" {
+	assert refused("-port", "0") && refused("-port", "65536") && refused("-port", "http")
+	assert refused("-history", "1")
+	assert refused("extra") && refused("-unknown", "1") && refused("-port") && refused("-")
+	assert !refused("-port", "65535", "-interval", "10ms", "-history", "2")
+}

@@ -1,0 +1,164 @@
+//! Extracts the configuration and statistics of CAKE instances from the output of "tc -s qdisc".
+
+import { readBody } from "./body"
+import { Header, parseHeader } from "./header"
+import { Classifier } from "./link"
+import { CakeStats, CakeTier } from "./types"
+import * as units from "./units"
+import { startsWith } from "std/algo"
+import { HashMap } from "std/collections/hashmap"
+import { split } from "std/string"
+
+/// Returns one entry per CAKE instance, in the order printed by tc. The queues of a multi-queue CAKE (cake_mq) are merged
+/// into a single entry. There is no limit on the number of qdiscs, tins or interfaces. An instance on an IFB of links
+/// is taken for ingress, as some versions of tc do not print the "ingress" option.
+export function parse(output: string, links: Classifier): CakeStats[] {
+	const found = splitBlocks(output)
+	const parents = new HashMap[string, Qdisc]()
+	for (const q of found) {
+		if (q.header.kind == "cake_mq") {
+			parents.set(key(q.header.device, q.header.handle), q)
+		}
+	}
+	const own: Qdisc[] = []
+	for (const q of found) {
+		const parent = parents.get(q.parentKey())
+		if (parent == null) {
+			own.push(q)
+		} else {
+			parent.queues.push(q.stats)
+		}
+	}
+	return own.map(q => {
+		const cs = merge(q.stats, q.queues)
+		if (links.isIfb(q.header.device)) {
+			cs.direction = "ingress"
+		}
+		return cs
+	})
+}
+
+/// A CAKE qdisc of any kind.
+class Qdisc {
+	header: Header
+	stats = new CakeStats()
+	/// Of a cake_mq, the CAKE qdiscs attached to it, one per hardware queue.
+	queues: CakeStats[] = []
+
+	constructor(header: Header, body: string[]) {
+		this.header = header
+		this.stats = header.stats()
+		readBody(this.stats, body)
+	}
+
+	/// The key of the qdisc that this one is attached to; that of none for a root qdisc.
+	parentKey(): string {
+		if (this.header.parent == "") {
+			return ""
+		}
+		// tc prints a class of the qdisc "0:" as ":1".
+		const major = split(this.header.parent, ":")[0]
+		return key(this.header.device, if (major == "") "0" else major)
+	}
+}
+
+/// Identifies a qdisc. Handles are unique only within a device, and neither contains a space.
+function key(device: string, handle: string): string { return `${device} ${handle}` }
+
+/// Groups the lines of the output by qdisc, and leaves out the qdiscs other than CAKE. A block starts at a line that
+/// begins with "qdisc", as every other line is indented or empty.
+function splitBlocks(output: string): Qdisc[] {
+	const found: Qdisc[] = []
+	let header: Header | null = null
+	let body: string[] = []
+	for (const line of [...split(output, "\n"), "qdisc "]) {
+		if (!startsWith(line, "qdisc ")) {
+			body.push(line)
+			continue
+		}
+		if (header != null && header.isCake()) {
+			found.push(new Qdisc(header, body))
+		}
+		header = parseHeader(line)
+		body = []
+	}
+	return found
+}
+
+/// Merges the queues of own. Counters are added, delays and sizes are reduced to their extremes, and the shared
+/// configuration is taken from the first queue.
+function merge(own: CakeStats, queues: CakeStats[]): CakeStats {
+	if (queues.length == 0) {
+		return own
+	}
+	const out = queues[0]
+	out.id = own.id
+	out.device = own.device
+	out.handle = own.handle
+	out.parent = own.parent
+	out.rawHeader = own.rawHeader
+	if (own.direction == "ingress") {
+		out.direction = "ingress"
+	}
+	let backlog = units.bytes(out.backlogBytes)
+	let used = units.bytes(out.memoryUsed)
+	let total = units.bytes(out.memoryTotal)
+	for (const q of queues.slice(1, queues.length)) {
+		out.sentBytes += q.sentBytes
+		out.sentPkts += q.sentPkts
+		out.dropped += q.dropped
+		out.overlimits += q.overlimits
+		out.requeues += q.requeues
+		out.backlogPkts += q.backlogPkts
+		backlog += units.bytes(q.backlogBytes)
+		used += units.bytes(q.memoryUsed)
+		total += units.bytes(q.memoryTotal)
+		// An empty size belongs to a queue that has not seen a packet.
+		out.minNetSize = smallest(out.minNetSize, q.minNetSize)
+		out.maxNetSize = largest(out.maxNetSize, q.maxNetSize)
+		out.minAdjSize = smallest(out.minAdjSize, q.minAdjSize)
+		out.maxAdjSize = largest(out.maxAdjSize, q.maxAdjSize)
+		for (const i of 0 ... q.tiers.length - 1) {
+			if (i < out.tiers.length) {
+				mergeTier(out.tiers[i], q.tiers[i])
+			} else {
+				out.tiers.push(q.tiers[i])
+			}
+		}
+	}
+	out.backlogBytes = units.formatBytes(backlog)
+	if (out.memoryUsed != "") {
+		out.memoryUsed = units.formatBytes(used)
+		out.memoryTotal = units.formatBytes(total)
+	}
+	return out
+}
+
+function mergeTier(sum: CakeTier, t: CakeTier) {
+	sum.backlog = units.formatBytes(units.bytes(sum.backlog) + units.bytes(t.backlog))
+	sum.pkDelay = longest(sum.pkDelay, t.pkDelay)
+	sum.avDelay = longest(sum.avDelay, t.avDelay)
+	sum.spDelay = longest(sum.spDelay, t.spDelay)
+	sum.pkts += t.pkts
+	sum.bytes += t.bytes
+	sum.wayInds += t.wayInds
+	sum.wayMiss += t.wayMiss
+	sum.wayCols += t.wayCols
+	sum.drops += t.drops
+	sum.marks += t.marks
+	sum.ackDrop += t.ackDrop
+	sum.spFlows += t.spFlows
+	sum.bkFlows += t.bkFlows
+	sum.unFlows += t.unFlows
+	if (t.maxLen > sum.maxLen) {
+		sum.maxLen = t.maxLen
+	}
+}
+
+function smallest(a: string, b: string): string {
+	return if (a == "" || b != "" && units.count(b) < units.count(a)) b else a
+}
+
+function largest(a: string, b: string): string { return if (a == "" || units.count(b) > units.count(a)) b else a }
+
+function longest(a: string, b: string): string { return if (units.milliseconds(b) > units.milliseconds(a)) b else a }

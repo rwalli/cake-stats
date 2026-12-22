@@ -1,0 +1,114 @@
+import { Hub } from "./hub"
+import { router } from "./server"
+import { CakeStats, History, HistorySample, StatsResponse } from "./types"
+import { Page } from "./web"
+import { indexOf, startsWith } from "std/algo"
+import { decode } from "std/encoding/json"
+import { Client, Request, Response, Server, get } from "std/http"
+import { monotonic, second, sleep } from "std/time"
+
+class Fake {
+	latest = new StatsResponse()
+
+	constructor() { this.latest.interfaces = [{ ...new CakeStats(), id: "<b>", device: "<b>", rawHeader: "a\xffb" }] }
+
+	history(): History { return [["__proto__", [{ ...new HistorySample(), t: 1.5, tx: 2.0 }]]] }
+}
+
+function message(error: string): StatsResponse { return { ...new StatsResponse(), error: error } }
+
+test "endpoints" {
+	const s = new Server()
+	s.addr = "127.0.0.1:0"
+	s.listen()
+	const routes = router(new Fake(), new Hub(), new Page())
+	const job = async s.serve(req => routes.handle(req))
+	const base = `http://${s.addr}`
+
+	const page = get(`${base}/`)
+	assert page.status == 200 && startsWith(page.body.text(), "<!doctype html>")
+	assert page.headers.has("content-security-policy") && page.headers.get("server") == "cake-stats"
+	const again = new Request("GET", `${base}/`)
+	again.headers.set("if-none-match", page.headers.get("etag")!)
+	const cached = new Client().send(again)
+	assert cached.status == 304 && cached.body.text() == ""
+
+	const stats = decode[StatsResponse](get(`${base}/api/stats`).body.text())
+	assert stats.interfaces[0].device == "<b>" && stats.interfaces[0].rawHeader == "a\u{fffd}b"
+	assert get(`${base}/api/history`).body.text() == "{\"__proto__\":[{\"t\":1.5,\"tx\":2,\"av\":0,\"pk\":0,\"dr\":0}]}"
+	assert get(`${base}/missing`).status == 404
+	s.close()
+}
+
+/// Reads until the stream holds text, or ends.
+function until(res: Response, text: string): bool {
+	let got = ""
+	while (indexOf(got, text) < 0) {
+		const piece = res.body.read(4096)
+		if (piece == null) {
+			return false
+		}
+		got += piece
+	}
+	return true
+}
+
+test "an event stream gets messages and does not delay the shutdown" {
+	const hub = new Hub()
+	hub.publish(message("first"))
+	const s = new Server()
+	s.addr = "127.0.0.1:0"
+	s.listen()
+	const routes = router(new Fake(), hub, new Page())
+	const job = async s.serve(req => routes.handle(req))
+	const res = get(`http://${s.addr}/events`)
+	assert res.headers.get("content-type") == "text/event-stream"
+	assert until(res, "first")
+	hub.publish(message("second"))
+	assert until(res, "second")
+	const began = monotonic()
+	hub.close()
+	s.close()
+	await job
+	assert monotonic() - began < second
+	assert !until(res, "data: ")
+}
+
+test "a slow stream gets the newest message only" {
+	const hub = new Hub()
+	const events = hub.subscribe()
+	for (const text of ["one", "two", "three"]) {
+		hub.publish(message(text))
+	}
+	assert events.read(4096) == ": connected\n\n"
+	const event = events.read(4096)!
+	assert indexOf(event, "three") >= 0 && indexOf(event, "two") < 0
+	events.close()
+	hub.publish(message("four"))
+	hub.close()
+	assert hub.subscribe().read(4096) == ": connected\n\n"
+}
+
+test "an event longer than a read arrives whole" {
+	const hub = new Hub()
+	const events = hub.subscribe()
+	events.read(4096)
+	hub.publish(message("long"))
+	let got = ""
+	while (indexOf(got, "\n\n") < 0) {
+		got += events.read(7)!
+	}
+	hub.close()
+	assert startsWith(got, "data: {") && events.read(7) == null
+}
+
+test "an idle stream is kept alive" {
+	const hub = new Hub()
+	const events = hub.subscribe()
+	events.read(4096)
+	const job = async hub.run()
+	const read = async events.read(4096)
+	sleep(31 * second)
+	assert await read == ": keep-alive\n\n"
+	hub.close()
+}

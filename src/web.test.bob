@@ -1,0 +1,18 @@
+import { Page, digest } from "./web"
+import { indexOf } from "std/algo"
+import { split } from "std/string"
+
+test "the page is complete and loads nothing" {
+	const page = new Page()
+	assert indexOf(page.html, "{{") < 0
+	for (const external of ["src=\"http", "href=\"http", "src=\"//", "href=\"//", "url(http", "url(\"http",
+		"@import"]) {
+		assert indexOf(page.html, external) < 0
+	}
+	for (const tag of ["style", "script"]) {
+		const parts = split(page.html, `<${tag}>`)
+		assert parts.length == 2
+		const content = split(parts[1], `</${tag}>`)[0]
+		assert indexOf(page.policy, `${tag}-src '${digest(content)}'`) >= 0
+	}
+}

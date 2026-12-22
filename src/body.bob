@@ -1,0 +1,154 @@
+//! The lines below the header of a CAKE qdisc.
+
+import { fields } from "./header"
+import { CakeStats, CakeTier } from "./types"
+import * as units from "./units"
+import { stripSuffix } from "std/string"
+
+/// Stores the lines in cs.
+export function readBody(cs: CakeStats, lines: string[]) {
+	const table = new TinTable()
+	for (const line of lines) {
+		const fs = fields(line)
+		// The table accepts any line, so it has to be the last reader.
+		if (fs.length > 0 && !readTotals(cs, fs)) {
+			table.read(cs, fs)
+		}
+	}
+}
+
+/// Stores a line above the table, given as its fields; whether it recognised the line.
+function readTotals(cs: CakeStats, fs: string[]): bool {
+	const n = fs.length
+	switch (fs[0]) {
+		case "Sent": // Sent 10 bytes 2 pkt (dropped 0, overlimits 0 requeues 0)
+			if (n < 11 || fs[2] != "bytes") {
+				return false
+			}
+			cs.sentBytes = units.count(fs[1])
+			cs.sentPkts = units.count(fs[3])
+			cs.dropped = units.count(stripSuffix(fs[6], ",") ?? fs[6])
+			cs.overlimits = units.count(fs[8])
+			cs.requeues = units.count(stripSuffix(fs[10], ")") ?? fs[10])
+		case "rate": // rate 0bit 0pps backlog 0b 0p requeues 0, if the qdisc has a rate estimator
+			return n > 3 && readBacklog(cs, fs.slice(3, n))
+		case "backlog": return readBacklog(cs, fs)
+		case "memory": // memory used: 238656b of 32Mb
+			if (n < 5 || fs[1] != "used:") {
+				return false
+			}
+			cs.memoryUsed = fs[2]
+			cs.memoryTotal = fs[4]
+		case "capacity": // capacity estimate: 50Mbit
+			if (n < 3 || fs[1] != "estimate:") {
+				return false
+			}
+			// An estimate of zero means that there is none.
+			if (fs[2] != "0bit") {
+				cs.capacityEstimate = fs[2]
+			}
+		case "min/max": return readSizes(cs, fs)
+		case "average": // average network hdr offset: 14
+			if (n < 5 || fs[3] != "offset:") {
+				return false
+			}
+			cs.avgHdrOffset = fs[4]
+		default: return false
+	}
+	return true
+}
+
+/// Reads "backlog 0b 0p requeues 0". The row of the table with the same name has other fields.
+function readBacklog(cs: CakeStats, fs: string[]): bool {
+	if (fs.length < 4 || fs[0] != "backlog" || fs[3] != "requeues") {
+		return false
+	}
+	cs.backlogBytes = fs[1]
+	cs.backlogPkts = units.count(fs[2])
+	return true
+}
+
+/// Reads "min/max network layer size: 28 / 1500". CAKE starts from a minimum above the maximum, so such a pair means that
+/// no packet has been seen and is not stored.
+function readSizes(cs: CakeStats, fs: string[]): bool {
+	const n = fs.length
+	if (n < 6 || fs[n - 2] != "/" || fs[1] != "network" && fs[1] != "overhead-adjusted") {
+		return false
+	}
+	const low = fs[n - 3]
+	const high = fs[n - 1]
+	if (units.count(low) > units.count(high)) {
+		return true
+	}
+	if (fs[1] == "network") {
+		cs.minNetSize = low
+		cs.maxNetSize = high
+	} else {
+		cs.minAdjSize = low
+		cs.maxAdjSize = high
+	}
+	return true
+}
+
+/// Reads the table with one column per tin. The "thresh" row is always the first one, so the line above it holds the
+/// names of the tins.
+class TinTable {
+	private previous: string[] = []
+	private started = false
+
+	read(cs: CakeStats, fs: string[]) {
+		if (!this.started) {
+			if (fs[0] != "thresh") {
+				this.previous = fs
+				return
+			}
+			this.started = true
+			cs.tiers = newTiers(this.previous, fs.length - 1)
+		}
+		for (const i of 1 ... fs.length - 1) {
+			if (i <= cs.tiers.length) {
+				setCell(cs.tiers[i - 1], fs[0], fs[i])
+			}
+		}
+	}
+}
+
+/// Stores the value of a tin in the row of a name. Unknown rows are skipped.
+function setCell(t: CakeTier, row: string, value: string) {
+	switch (row) {
+		case "thresh": t.thresh = value
+		case "target": t.target = value
+		case "interval": t.interval = value
+		case "pk_delay": t.pkDelay = value
+		case "av_delay": t.avDelay = value
+		case "sp_delay": t.spDelay = value
+		case "backlog": t.backlog = value
+		case "pkts": t.pkts = units.count(value)
+		case "bytes": t.bytes = units.count(value)
+		case "way_inds": t.wayInds = units.count(value)
+		case "way_miss": t.wayMiss = units.count(value)
+		case "way_cols": t.wayCols = units.count(value)
+		case "drops": t.drops = units.count(value)
+		case "marks": t.marks = units.count(value)
+		case "ack_drop": t.ackDrop = units.count(value)
+		case "sp_flows": t.spFlows = units.count(value)
+		case "bk_flows": t.bkFlows = units.count(value)
+		case "un_flows": t.unFlows = units.count(value)
+		case "max_len": t.maxLen = units.count(value)
+		case "quantum": t.quantum = units.count(value)
+		default: return
+	}
+}
+
+/// Makes count tins named after the words of the heading of the table.
+function newTiers(words: string[], count: i32): CakeTier[] {
+	const tiers = new CakeTier[](count)
+	let at = 0
+	for (const tier of tiers) {
+		if (at >= words.length) { break }
+		const pair = at + 1 < words.length && (words[at] == "Best" || words[at] == "Tin")
+		tier.name = if (pair) `${words[at]} ${words[at + 1]}` else words[at]
+		at += if (pair) 2 else 1
+	}
+	return tiers
+}

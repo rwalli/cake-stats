@@ -1,0 +1,162 @@
+//! Tells which network interfaces are intermediate functional block (IFB) devices. Traffic is redirected to an IFB in
+//! order to shape it on ingress, so a CAKE instance attached to one handles incoming traffic.
+
+import { IFLA_IFNAME, IFLA_INFO_KIND, IFLA_LINKINFO } from "linux/if_link.h"
+import { NETLINK_ROUTE, NLMSG_DONE, NLMSG_ERROR, NLM_F_DUMP, NLM_F_REQUEST } from "linux/netlink.h"
+import { RTM_GETLINK, RTM_NEWLINK } from "linux/rtnetlink.h"
+import { startsWith } from "std/algo"
+import { HashMap } from "std/collections/hashmap"
+import { monotonic, second } from "std/time"
+import { AF_NETLINK, SOCK_CLOEXEC, SOCK_RAW, socket } from "sys/socket.h"
+import { close, read, write } from "unistd.h"
+
+/// How long the kind of a known interface is trusted, since an interface can be replaced by one of another kind with the
+/// same name.
+const maxAge = 5 * second
+
+// The sizes of struct nlmsghdr, struct ifinfomsg and struct rtattr. The last is also the alignment of attributes.
+const headerSize: i32 = 16
+const infoSize: i32 = 16
+const attrSize: i32 = 4
+const attrTypeMask: u64 = 0x3fff
+
+/// Reports whether a network interface is an IFB.
+export interface Classifier { isIfb(name: string): bool }
+
+/// Recognises an IFB by the conventional prefix of its name, as in "ifb0" or "ifb4pppoe-wan".
+export class NameClassifier implements Classifier { isIfb(name: string): bool { return startsWith(name, "ifb") } }
+
+/// The kind of every interface by its name; empty for one without a kind, such as a physical device.
+export type Kinds = HashMap[string, string]
+
+/// Asks the kernel for the kind of each interface, so an IFB is recognised whatever it is called. The name decides for an
+/// interface that the kernel does not list.
+export class KernelClassifier implements Classifier {
+	private load: () => Kinds throws IoError
+	private kinds: Kinds = new HashMap[string, string]()
+	private loadedAt: i64 = 0
+
+	constructor(load: () => Kinds throws IoError = loadKinds) { this.load = load }
+
+	isIfb(name: string): bool {
+		let kind = this.kinds.get(name)
+		if (kind == null || monotonic() - this.loadedAt > maxAge) {
+			this.refresh()
+			kind = this.kinds.get(name)
+		}
+		return if (kind == null) new NameClassifier().isIfb(name) else kind == "ifb"
+	}
+
+	private refresh() {
+		try {
+			this.kinds = this.load()
+		} catch (e: IoError) {
+			this.kinds = new HashMap[string, string]()
+		}
+		this.loadedAt = monotonic()
+	}
+}
+
+/// Requests all interfaces over netlink.
+export function loadKinds(): Kinds throws IoError {
+	const fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE)
+	if (fd < 0) {
+		throw new IoError("Other", "socket", "netlink")
+	}
+	try {
+		// A struct nlmsghdr, with a sequence number and a port of zero, and a zeroed struct ifinfomsg.
+		const size = headerSize + infoSize
+		const request = new u8[](size)
+		request[0] = size as u8
+		request[4] = RTM_GETLINK as u8
+		const flags: i32 = NLM_F_REQUEST | NLM_F_DUMP
+		request[6] = flags as u8
+		request[7] = (flags >> 8) as u8
+		if (write(fd, request, size as u64) != size) {
+			throw new IoError("Other", "write", "netlink")
+		}
+		const kinds = new HashMap[string, string]()
+		const buffer = new u8[](1 << 16)
+		while (true) {
+			// The kernel has prepared the reply by now, so this does not wait.
+			const n = read(fd, buffer, buffer.length as u64) as i32
+			if (n <= 0) {
+				throw new IoError("Other", "read", "netlink")
+			}
+			if (readMessages(String.fromBytes(buffer.slice(0, n)), kinds)) {
+				return kinds
+			}
+		}
+	} finally {
+		close(fd)
+	}
+}
+
+/// Adds the interfaces in a datagram to kinds; whether it was the last one.
+function readMessages(datagram: string, kinds: Kinds): bool throws IoError {
+	let rest = datagram
+	while (rest.length >= headerSize) {
+		const size = number(rest, 0, 4) as i64
+		if (size < headerSize || size > rest.length) { break }
+		const message = rest.slice(0, size as i32)
+		const kind = number(message, 4, 2) as i32
+		if (kind == NLMSG_DONE) {
+			return true
+		}
+		if (kind == NLMSG_ERROR) {
+			throw new IoError("Other", "read", "netlink")
+		}
+		if (kind == RTM_NEWLINK && size >= headerSize + infoSize) {
+			const attrs = message.slice(headerSize + infoSize, message.length)
+			const name = attribute(attrs, IFLA_IFNAME)
+			if (name != null) {
+				kinds.set(cString(name), infoKind(attribute(attrs, IFLA_LINKINFO) ?? ""))
+			}
+		}
+		rest = after(rest, size as i32)
+	}
+	return false
+}
+
+/// Extracts IFLA_INFO_KIND from the nested attributes of IFLA_LINKINFO.
+function infoKind(nested: string): string { return cString(attribute(nested, IFLA_INFO_KIND) ?? "") }
+
+/// The value of the first attribute of a type, or null if there is none before the end or a malformed attribute.
+function attribute(attrs: string, wanted: i32): string | null {
+	let rest = attrs
+	while (rest.length >= attrSize) {
+		const size = number(rest, 0, 2) as i32
+		if (size < attrSize || size > rest.length) {
+			return null
+		}
+		if (((number(rest, 2, 2) & attrTypeMask) as i32) == wanted) {
+			return rest.slice(attrSize, size)
+		}
+		rest = after(rest, size)
+	}
+	return null
+}
+
+/// What follows the first size bytes of s and their padding.
+function after(s: string, size: i32): string {
+	const aligned = (size + attrSize - 1) & ~(attrSize - 1)
+	return if (aligned >= s.length) "" else s.slice(aligned, s.length)
+}
+
+/// The n bytes of s at an offset as an integer. Every processor that Bober supports is little-endian, as is netlink there.
+function number(s: string, at: i32, n: i32): u64 {
+	let v: u64 = 0
+	for (const i of 0 ... n - 1) {
+		v |= (s[at + i] as u64) << (8 * i)
+	}
+	return v
+}
+
+function cString(s: string): string {
+	for (const i of 0 ... s.length - 1) {
+		if (s[i] == 0) {
+			return s.slice(0, i).copy()
+		}
+	}
+	return s.copy()
+}

@@ -1,0 +1,73 @@
+import { bytes, count, formatBytes, milliseconds } from "./units"
+
+test "counters" {
+	const cases: [string, u64][] = [
+		["0", 0],
+		["42", 42],
+		["42p", 42],
+		["18446744073709551615", 18446744073709551615],
+		["18446744073709551616", 0],
+		["", 0],
+		["p", 0],
+		["abc", 0],
+		["-1", 0],
+		["93,132", 0]
+	]
+	for (const [text, want] of cases) {
+		assert count(text) == want
+	}
+}
+
+test "sizes" {
+	const cases: [string, u64][] = [
+		["0b", 0],
+		["238656b", 238656],
+		["4097Kb", 4195328],
+		["32Mb", 33554432],
+		["1Gb", 1073741824],
+		["1.5Mb", 1572864],
+		["", 0],
+		["b", 0],
+		["12", 0],
+		["-5b", 0],
+		["NaNb", 0],
+		["Infb", 0],
+		["1e300Gb", 0]
+	]
+	for (const [text, want] of cases) {
+		assert bytes(text) == want
+	}
+}
+
+test "delays" {
+	const cases: [string, f64][] = [
+		["0us", 0.0],
+		["500us", 0.5],
+		["1ms", 1.0],
+		["5.81ms", 5.81],
+		["2s", 2000.0],
+		["", 0.0],
+		["0", 0.0],
+		["us", 0.0],
+		["5 ms", 0.0]
+	]
+	for (const [text, want] of cases) {
+		assert milliseconds(text) == want
+	}
+}
+
+test "formatted sizes read back the same" {
+	const cases: [u64, string][] = [
+		[0, "0b"],
+		[1, "1b"],
+		[1000, "1000b"],
+		[1024, "1Kb"],
+		[220000, "220000b"],
+		[67108864, "64Mb"],
+		[3221225472, "3Gb"]
+	]
+	for (const [n, want] of cases) {
+		assert formatBytes(n) == want
+		assert bytes(want) == n
+	}
+}

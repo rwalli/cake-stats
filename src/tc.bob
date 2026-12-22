@@ -1,0 +1,114 @@
+//! Runs the tc utility of iproute2.
+
+import { MFD_CLOEXEC, memfd_create } from "./memfd.h"
+import { SIGKILL, kill } from "signal.h"
+import { posix_spawn, posix_spawn_file_actions_adddup2, posix_spawn_file_actions_destroy, posix_spawn_file_actions_init,
+	posix_spawn_file_actions_t, posix_spawnattr_destroy, posix_spawnattr_init, posix_spawnattr_t } from "spawn.h"
+import { fromCString } from "std/c"
+import { exists, readFile } from "std/fs"
+import { Process, env } from "std/process"
+import { split, trim } from "std/string"
+import { sleep } from "std/time"
+import { strerror } from "string.h"
+import { close } from "unistd.h"
+
+/// Provides text in the format of "tc -s qdisc", within a time in ns.
+export interface Source { read(timeout: i64): string throws IoError }
+
+export class Tc implements Source {
+	private path: string | null
+
+	/// Runs the program at path, or if null, the tc that find gives at the time.
+	constructor(path: string | null = null) { this.path = path }
+
+	read(timeout: i64): string throws IoError {
+		const path = this.path ?? find("tc", env("PATH") ?? "", ["/sbin/tc", "/usr/sbin/tc"])
+		return output([path, "-s", "qdisc"], timeout)
+	}
+}
+
+/// The first file called name in the directories of search, which has the form of PATH, or else the first path that
+/// exists. The PATH of an unprivileged user often lacks the sbin directories.
+function find(name: string, search: string, paths: string[]): string {
+	const candidates = split(search, ":").filter(dir => dir != "").map(dir => `${dir}/${name}`)
+	for (const path of [...candidates, ...paths]) {
+		try {
+			if (exists(path)) {
+				return path
+			}
+		} catch (e: IoError) {} // A directory that cannot be read has nothing to run.
+	}
+	return name
+}
+
+/// What the program argv prints on its standard output. If it fails, the error holds its standard error; if it runs for
+/// longer than timeout ns, it is killed.
+function output(argv: string[], timeout: i64): string throws IoError {
+	const what = argv.join(" ")
+	// The output goes to files in memory, so the program never waits for a reader.
+	const out = memoryFile("stdout")
+	const err = memoryFile("stderr")
+	try {
+		const pid = start(argv, out, err)
+		const exit = async new Process(pid as i64).wait()
+		const [first] = await ...[exit, async expire(timeout)]
+		if (first == 1) {
+			kill(pid, SIGKILL)
+			await exit
+			throw new IoError("TimedOut", "run", what)
+		}
+		const status = await exit
+		if (status != 0) {
+			const reason = trim(readFile(link(err)))
+			throw new IoError("Other", "run",
+				`${what}: exit status ${status}${if (reason == "") "" else ": "}${reason}`)
+		}
+		return readFile(link(out))
+	} finally {
+		close(out)
+		close(err)
+	}
+}
+
+function expire(timeout: i64): i32 {
+	sleep(timeout)
+	return 0
+}
+
+/// The descriptor of a new file in memory.
+function memoryFile(name: string): i32 throws IoError {
+	const fd = memfd_create(name, MFD_CLOEXEC)
+	if (fd < 0) {
+		throw new IoError("OutOfResources", "memfd_create", name)
+	}
+	return fd
+}
+
+/// Starts argv with the descriptors out and err as its output; its process ID.
+function start(argv: string[], out: i32, err: i32): i32 throws IoError {
+	const actions = new posix_spawn_file_actions_t()
+	const attributes = new posix_spawnattr_t()
+	posix_spawn_file_actions_init(actions)
+	posix_spawnattr_init(attributes)
+	posix_spawn_file_actions_adddup2(actions, out, 1)
+	posix_spawn_file_actions_adddup2(actions, err, 2)
+	const pid = new i32[](1)
+	const failed = posix_spawn(pid, argv[0], actions, attributes, argv, environment())
+	posix_spawn_file_actions_destroy(actions)
+	posix_spawnattr_destroy(attributes)
+	if (failed != 0) {
+		throw new IoError("Other", "run", `${argv.join(" ")}: ${fromCString(strerror(failed))}`)
+	}
+	return pid[0]
+}
+
+/// The environment of this program, but with untranslated messages and numbers.
+function environment(): string[] throws IoError {
+	const own = split(readFile("/proc/self/environ"), "\0").filter(v => v != "" && !isLocale(v))
+	return [...own, "LC_ALL=C"]
+}
+
+function isLocale(variable: string): bool { return split(variable, "=")[0] == "LC_ALL" }
+
+/// A path that opens the file of a descriptor anew, at its start.
+function link(fd: i32): string { return `/proc/self/fd/${fd}` }
