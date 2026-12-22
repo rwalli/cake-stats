@@ -70,25 +70,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26'
+      - name: Install Bober
+        run: |
+          curl -fsSL https://bober-lang.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
 
-      - name: Install easyjson
-        run: go install github.com/mailru/easyjson/easyjson@latest
-
-      - name: Generate code
-        run: go generate ./...
+      - name: Check
+        run: bober check src
 
       - name: Run tests
-        run: go test -v ./...
+        run: bober test src
 
       - name: Run frontend tests
-        run: node --test pkg/web/tests/*.test.js
-
-      - name: Run vet
-        run: go vet ./...
+        run: node --test web/tests/*.test.js
 
   # ──────────────────────────────────────────────────────────────────────────
   # Build: cross-compile for all targets
@@ -103,63 +97,28 @@ jobs:
     strategy:
       matrix:
         include:
-          # Linux
-          - { goos: linux,   goarch: amd64,   name: linux-amd64   }
-          - { goos: linux,   goarch: arm64,   name: linux-arm64   }
-          - { goos: linux,   goarch: arm,     goarm: 7, name: linux-armv7 }
-          - { goos: linux,   goarch: arm,     goarm: 6, name: linux-armv6 }
-          - { goos: linux,   goarch: 386,     name: linux-386     }
-          - { goos: linux,   goarch: mips,    name: linux-mips,    gomips: softfloat }
-          - { goos: linux,   goarch: mipsle,  name: linux-mipsle,  gomips: softfloat }
-          - { goos: linux,   goarch: mips64,  name: linux-mips64  }
-          - { goos: linux,   goarch: mips64le,name: linux-mips64le}
-          # Windows
-          - { goos: windows, goarch: amd64,   name: windows-amd64, ext: .exe }
-          - { goos: windows, goarch: 386,     name: windows-386,   ext: .exe }
-          - { goos: windows, goarch: arm64,   name: windows-arm64, ext: .exe }
-          # FreeBSD (pfSense / OPNsense)
-          - { goos: freebsd, goarch: amd64,   name: freebsd-amd64 }
-          - { goos: freebsd, goarch: arm64,   name: freebsd-arm64 }
+          - { target: x86_64-linux, flags: -baseline, name: linux-amd64 }
+          - { target: arm64-linux,  flags: "",        name: linux-arm64 }
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26'
-
-      - name: Install easyjson
-        run: go install github.com/mailru/easyjson/easyjson@latest
-
-      - name: Generate code
-        run: go generate ./...
+      - name: Install Bober
+        run: |
+          curl -fsSL https://bober-lang.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
 
       - name: Build
-        env:
-          GOOS:        ${{ matrix.goos }}
-          GOARCH:      ${{ matrix.goarch }}
-          GOARM:       ${{ matrix.goarm }}
-          GOMIPS:      ${{ matrix.gomips }}
-          CGO_ENABLED: 0
         run: |
-          TAG="${{ needs.auto-tag.outputs.new_tag || github.ref_name }}"
+          echo "${{ needs.auto-tag.outputs.new_tag || github.ref_name }}" > src/version.txt
           mkdir -p dist
-          go build \
-            -ldflags "-s -w -X main.Version=${TAG}" \
-            -o "dist/cake-stats-${{ matrix.name }}${{ matrix.ext }}" \
-            ./cmd/cake-stats
+          bober build -release ${{ matrix.flags }} -target ${{ matrix.target }} \
+            -o "dist/cake-stats-${{ matrix.name }}" src/main.bob
 
       - name: Archive
         run: |
           cd dist
-          if [ "${{ matrix.goos }}" = "windows" ]; then
-            zip  "cake-stats-${{ matrix.name }}.zip" \
-                 "cake-stats-${{ matrix.name }}${{ matrix.ext }}"
-          else
-            tar -czf "cake-stats-${{ matrix.name }}.tar.gz" \
-                     "cake-stats-${{ matrix.name }}"
-          fi
+          tar -czf "cake-stats-${{ matrix.name }}.tar.gz" "cake-stats-${{ matrix.name }}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -190,8 +149,7 @@ jobs:
       - name: Collect release assets
         run: |
           mkdir -p release
-          find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" \) \
-            -exec cp {} release/ \;
+          find artifacts -type f -name "*.tar.gz" -exec cp {} release/ \;
           ls -lh release/
 
       - name: Create GitHub Release
